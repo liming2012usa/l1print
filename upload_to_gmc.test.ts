@@ -11,6 +11,7 @@ import {
   isNetworkError,
   parseBatchSize,
   parseRefreshDays,
+  parseConfirmDelaySeconds,
   shouldReuploadVariant,
   parseLimit,
   createRestProductId,
@@ -672,4 +673,24 @@ test('deleteStaleProducts returns a report with deleted/alreadyGone/failed', asy
   const report = await quiet(() => deleteStaleProducts(['A', 'B', 'C'], 'M', MAPPING, api, db, false, 10));
   assert.deepEqual(report, { planned: 3, deleted: 1, alreadyGone: 1, failed: 1 });
   db.close();
+});
+
+// ---------- confirm delay (pre-mutation countdown) ----------
+
+test('parseConfirmDelaySeconds allows 0 and caps; rejects negatives/junk', () => {
+  assert.equal(parseConfirmDelaySeconds('10'), 10);
+  assert.equal(parseConfirmDelaySeconds('0'), 0); // 0 = no wait
+  assert.equal(parseConfirmDelaySeconds('999'), 120); // capped
+  assert.equal(parseConfirmDelaySeconds('-5'), undefined);
+  assert.equal(parseConfirmDelaySeconds('abc'), undefined);
+  assert.equal(parseConfirmDelaySeconds(''), undefined);
+  assert.equal(parseConfirmDelaySeconds(undefined), undefined);
+});
+
+test('parseCliArgs: confirm delay defaults to 10s; flags/--yes override', () => {
+  assert.equal(parseCliArgs([]).confirmDelayMs, 10_000); // default
+  assert.equal(parseCliArgs(['--confirm-delay', '3']).confirmDelayMs, 3_000);
+  assert.equal(parseCliArgs(['--confirm-delay=0']).confirmDelayMs, 0);
+  assert.equal(parseCliArgs(['--yes']).confirmDelayMs, 0);
+  assert.equal(parseCliArgs(['--no-wait']).confirmDelayMs, 0);
 });

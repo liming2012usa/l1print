@@ -23,6 +23,7 @@ interface CliOptions {
   limit?: number;
   batchSize: number;
   refreshMaxAgeMs: number;
+  confirmDelayMs: number;
   includeDescriptionInInference: boolean;
 }
 
@@ -167,6 +168,10 @@ const MAX_BATCH_SIZE = 1000;
 // safely under 30 days; requires the sync to run at least every few days.
 const DEFAULT_REFRESH_DAYS = 25;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+// Countdown shown before the first mutating call so you can eyeball the plan
+// and Ctrl+C to abort. Set to 0 (or --yes) for unattended/cron runs.
+const DEFAULT_CONFIRM_DELAY_SECONDS = 10;
+const MAX_CONFIRM_DELAY_SECONDS = 120;
 const DEFAULT_GENDER: GenderValue = 'male';
 const DEFAULT_KIDS_GENDER: GenderValue = 'unisex';
 const DEFAULT_AGE_GROUP: AgeGroupValue = 'adult';
@@ -270,6 +275,7 @@ function parseCliArgs(args: string[]): CliOptions {
   let limit: number | undefined;
   let batchSize = parseBatchSize(process.env.GMC_BATCH_SIZE) ?? DEFAULT_BATCH_SIZE;
   let refreshDays = parseRefreshDays(process.env.GMC_REFRESH_DAYS) ?? DEFAULT_REFRESH_DAYS;
+  let confirmDelaySeconds = parseConfirmDelaySeconds(process.env.GMC_CONFIRM_DELAY) ?? DEFAULT_CONFIRM_DELAY_SECONDS;
   let includeDescriptionInInference = false;
 
   for (let i = 0; i < args.length; i += 1) {
@@ -311,6 +317,14 @@ function parseCliArgs(args: string[]): CliOptions {
     } else if (arg.startsWith('--refresh-days=')) {
       const [, value] = arg.split('=');
       refreshDays = parseRefreshDays(value) ?? refreshDays;
+    } else if (arg === '--confirm-delay' && args[i + 1]) {
+      confirmDelaySeconds = parseConfirmDelaySeconds(args[i + 1]) ?? confirmDelaySeconds;
+      i += 1;
+    } else if (arg.startsWith('--confirm-delay=')) {
+      const [, value] = arg.split('=');
+      confirmDelaySeconds = parseConfirmDelaySeconds(value) ?? confirmDelaySeconds;
+    } else if (arg === '--yes' || arg === '-y' || arg === '--no-wait') {
+      confirmDelaySeconds = 0;
     }
   }
 
@@ -321,6 +335,7 @@ function parseCliArgs(args: string[]): CliOptions {
     limit,
     batchSize,
     refreshMaxAgeMs: refreshDays * MS_PER_DAY,
+    confirmDelayMs: confirmDelaySeconds * 1000,
     includeDescriptionInInference,
   };
 }
@@ -360,6 +375,31 @@ function parseRefreshDays(value?: string): number | undefined {
     return parsed;
   }
   return undefined;
+}
+
+function parseConfirmDelaySeconds(value?: string): number | undefined {
+  if (value === undefined || value === '') return undefined;
+  const parsed = Number(value);
+  if (Number.isFinite(parsed) && parsed >= 0) {
+    return Math.min(Math.floor(parsed), MAX_CONFIRM_DELAY_SECONDS);
+  }
+  return undefined;
+}
+
+// Counts down before the first mutating call, letting the user read the plan
+// and Ctrl+C to abort. Returns false if a stop was requested during the wait.
+async function waitBeforeMutating(delayMs: number): Promise<boolean> {
+  let remaining = Math.ceil(delayMs / 1000);
+  while (remaining > 0) {
+    if (isStopRequested()) return false;
+    process.stdout.write(
+      colorizeRed(`\rStarting in ${remaining}s... press Ctrl+C now to abort   `),
+    );
+    await sleep(1000);
+    remaining -= 1;
+  }
+  process.stdout.write(`\r${' '.repeat(50)}\r`);
+  return !isStopRequested();
 }
 
 // Decides whether a feed variant must be (re)uploaded: when it is new, when its
@@ -1762,6 +1802,7 @@ async function main() {
   let deleteReport: DeleteReport | undefined;
   let deletesSkipped = false;
   let dryRun = false;
+  let aborted = false;
   try {
     const cliOptions = parseCliArgs(process.argv.slice(2));
     dryRun = cliOptions.dryRun;
@@ -1867,11 +1908,32 @@ async function main() {
       `Using custombatch with batch size ${cliOptions.batchSize}; refreshing unchanged products older than ${Math.round(cliOptions.refreshMaxAgeMs / MS_PER_DAY)} days.`,
     );
 
-    if (staleOfferIds.length) {
-      deleteReport = await deleteStaleProducts(staleOfferIds, merchantId, mappingOptions, contentApi, db, cliOptions.dryRun, cliOptions.batchSize);
+    // Give the operator a window to read the plan and abort before anything is
+    // written to Merchant Center. Skipped for dry-runs, no-op runs, and when the
+    // delay is 0 (e.g. --yes / cron).
+    const hasWork = uploadQueue.length > 0 || staleOfferIds.length > 0;
+    if (!cliOptions.dryRun && hasWork && cliOptions.confirmDelayMs > 0) {
+      console.log(
+        `About to change Merchant Center: ${uploadQueue.length} to upload, ${staleOfferIds.length} to delete.`,
+      );
+      const proceed = await waitBeforeMutating(cliOptions.confirmDelayMs);
+      if (!proceed) {
+        aborted = true;
+        console.log(
+          colorizeRed(
+            `Aborted before any changes. (planned: ${uploadQueue.length} upload, ${staleOfferIds.length} delete)`,
+          ),
+        );
+      }
     }
 
-    uploadReport = await uploadProducts(uploadQueue, merchantId, contentApi, db, cliOptions.dryRun, cliOptions.batchSize);
+    if (!aborted) {
+      if (staleOfferIds.length) {
+        deleteReport = await deleteStaleProducts(staleOfferIds, merchantId, mappingOptions, contentApi, db, cliOptions.dryRun, cliOptions.batchSize);
+      }
+
+      uploadReport = await uploadProducts(uploadQueue, merchantId, contentApi, db, cliOptions.dryRun, cliOptions.batchSize);
+    }
   } finally {
     if (db) {
       db.close();
@@ -1879,7 +1941,9 @@ async function main() {
     }
   }
 
-  printRunSummary(uploadReport, deleteReport, deletesSkipped, dryRun);
+  if (!aborted) {
+    printRunSummary(uploadReport, deleteReport, deletesSkipped, dryRun);
+  }
 
   const endTime = Date.now();
   const durationSeconds = ((endTime - startTime) / 1000).toFixed(2);
@@ -1903,6 +1967,7 @@ export {
   isNetworkError,
   parseBatchSize,
   parseRefreshDays,
+  parseConfirmDelaySeconds,
   shouldReuploadVariant,
   parseLimit,
   createRestProductId,
