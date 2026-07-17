@@ -10,6 +10,8 @@ import {
   isNotFoundError,
   isNetworkError,
   parseBatchSize,
+  parseRefreshDays,
+  shouldReuploadVariant,
   parseLimit,
   createRestProductId,
   indexBatchResults,
@@ -559,4 +561,40 @@ test('upsertVariantRecord inserts then updates on conflict', () => {
   assert.equal(loadCachedVariants(db).get('A')?.hash, 'h2');
   assert.equal(loadCachedVariants(db).size, 1);
   db.close();
+});
+
+// ---------- 30-day expiry refresh ----------
+
+test('parseRefreshDays accepts 1..29 days only', () => {
+  assert.equal(parseRefreshDays('25'), 25);
+  assert.equal(parseRefreshDays('1'), 1);
+  assert.equal(parseRefreshDays('30'), undefined); // must stay under 30
+  assert.equal(parseRefreshDays('0'), undefined);
+  assert.equal(parseRefreshDays('abc'), undefined);
+  assert.equal(parseRefreshDays(undefined), undefined);
+});
+
+test('shouldReuploadVariant: new, changed, aged, and fresh', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const maxAge = 25 * DAY;
+  const now = 1_000_000_000_000;
+
+  // new (no cache) -> upload
+  assert.equal(shouldReuploadVariant(undefined, 'h', maxAge, now), true);
+  // changed hash -> upload
+  assert.equal(shouldReuploadVariant({ offerId: 'A', hash: 'old', updatedAt: now }, 'new', maxAge, now), true);
+  // unchanged + fresh (uploaded 10 days ago) -> skip
+  assert.equal(shouldReuploadVariant({ offerId: 'A', hash: 'h', updatedAt: now - 10 * DAY }, 'h', maxAge, now), false);
+  // unchanged + aged (26 days) -> refresh to beat GMC expiry
+  assert.equal(shouldReuploadVariant({ offerId: 'A', hash: 'h', updatedAt: now - 26 * DAY }, 'h', maxAge, now), true);
+  // exactly at threshold -> refresh
+  assert.equal(shouldReuploadVariant({ offerId: 'A', hash: 'h', updatedAt: now - 25 * DAY }, 'h', maxAge, now), true);
+});
+
+test('parseCliArgs parses --refresh-days into refreshMaxAgeMs; default 25', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  assert.equal(parseCliArgs([]).refreshMaxAgeMs, 25 * DAY);
+  assert.equal(parseCliArgs(['--refresh-days', '10']).refreshMaxAgeMs, 10 * DAY);
+  assert.equal(parseCliArgs(['--refresh-days=7']).refreshMaxAgeMs, 7 * DAY);
+  assert.equal(parseCliArgs(['--refresh-days', '99']).refreshMaxAgeMs, 25 * DAY); // invalid -> default
 });

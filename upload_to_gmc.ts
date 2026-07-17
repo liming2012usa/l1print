@@ -22,6 +22,7 @@ interface CliOptions {
   dryRun: boolean;
   limit?: number;
   batchSize: number;
+  refreshMaxAgeMs: number;
   includeDescriptionInInference: boolean;
 }
 
@@ -148,6 +149,11 @@ const RETRY_MAX_DELAY_MS = 120_000;
 // Google accepts large batches; we keep a conservative default and a hard cap.
 const DEFAULT_BATCH_SIZE = 500;
 const MAX_BATCH_SIZE = 1000;
+// GMC products expire ~30 days after their last insert/update. Re-upload
+// unchanged products once they are older than this so they never lapse. Kept
+// safely under 30 days; requires the sync to run at least every few days.
+const DEFAULT_REFRESH_DAYS = 25;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const DEFAULT_GENDER: GenderValue = 'male';
 const DEFAULT_KIDS_GENDER: GenderValue = 'unisex';
 const DEFAULT_AGE_GROUP: AgeGroupValue = 'adult';
@@ -250,6 +256,7 @@ function parseCliArgs(args: string[]): CliOptions {
   let dryRun = false;
   let limit: number | undefined;
   let batchSize = parseBatchSize(process.env.GMC_BATCH_SIZE) ?? DEFAULT_BATCH_SIZE;
+  let refreshDays = parseRefreshDays(process.env.GMC_REFRESH_DAYS) ?? DEFAULT_REFRESH_DAYS;
   let includeDescriptionInInference = false;
 
   for (let i = 0; i < args.length; i += 1) {
@@ -285,10 +292,24 @@ function parseCliArgs(args: string[]): CliOptions {
     } else if (arg.startsWith('--batch-size=')) {
       const [, value] = arg.split('=');
       batchSize = parseBatchSize(value) ?? batchSize;
+    } else if (arg === '--refresh-days' && args[i + 1]) {
+      refreshDays = parseRefreshDays(args[i + 1]) ?? refreshDays;
+      i += 1;
+    } else if (arg.startsWith('--refresh-days=')) {
+      const [, value] = arg.split('=');
+      refreshDays = parseRefreshDays(value) ?? refreshDays;
     }
   }
 
-  return { xmlPath, metaPath, dryRun, limit, batchSize, includeDescriptionInInference };
+  return {
+    xmlPath,
+    metaPath,
+    dryRun,
+    limit,
+    batchSize,
+    refreshMaxAgeMs: refreshDays * MS_PER_DAY,
+    includeDescriptionInInference,
+  };
 }
 
 function resolvePath(inputPath?: string): string {
@@ -316,6 +337,30 @@ function parseBatchSize(value?: string): number | undefined {
     return Math.min(Math.floor(parsed), MAX_BATCH_SIZE);
   }
   return undefined;
+}
+
+function parseRefreshDays(value?: string): number | undefined {
+  if (!value) return undefined;
+  const parsed = Number(value);
+  // Must stay under GMC's ~30-day expiry to be useful.
+  if (Number.isFinite(parsed) && parsed >= 1 && parsed < 30) {
+    return parsed;
+  }
+  return undefined;
+}
+
+// Decides whether a feed variant must be (re)uploaded: when it is new, when its
+// content changed, or when the cached copy is old enough that GMC would soon
+// expire it. The age check is what keeps unchanged products from lapsing.
+function shouldReuploadVariant(
+  cached: CachedVariantRecord | undefined,
+  hash: string,
+  refreshMaxAgeMs: number,
+  now: number,
+): boolean {
+  if (!cached) return true;
+  if (cached.hash !== hash) return true;
+  return now - cached.updatedAt >= refreshMaxAgeMs;
 }
 
 async function loadFeedProducts(xmlPath: string): Promise<FeedProduct[]> {
@@ -1725,7 +1770,7 @@ async function main() {
       }
       const hash = hashProduct(product);
       const cached = cachedVariants.get(product.offerId);
-      if (cached && cached.hash === hash) {
+      if (!shouldReuploadVariant(cached, hash, cliOptions.refreshMaxAgeMs, Date.now())) {
         continue;
       }
       uploadQueue.push({ product, hash });
@@ -1759,7 +1804,9 @@ async function main() {
 
     const contentApi = await createContentClient();
 
-    console.log(`Using custombatch with batch size ${cliOptions.batchSize}.`);
+    console.log(
+      `Using custombatch with batch size ${cliOptions.batchSize}; refreshing unchanged products older than ${Math.round(cliOptions.refreshMaxAgeMs / MS_PER_DAY)} days.`,
+    );
 
     if (staleOfferIds.length) {
       await deleteStaleProducts(staleOfferIds, merchantId, mappingOptions, contentApi, db, cliOptions.dryRun, cliOptions.batchSize);
@@ -1794,6 +1841,8 @@ export {
   isNotFoundError,
   isNetworkError,
   parseBatchSize,
+  parseRefreshDays,
+  shouldReuploadVariant,
   parseLimit,
   createRestProductId,
   indexBatchResults,
