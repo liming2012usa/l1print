@@ -136,6 +136,19 @@ interface UploadQueueItem {
   hash: string;
 }
 
+interface UploadReport {
+  planned: number;
+  success: number;
+  failed: number;
+}
+
+interface DeleteReport {
+  planned: number;
+  deleted: number;
+  alreadyGone: number;
+  failed: number;
+}
+
 const DEFAULT_XML_PATH = path.resolve(__dirname, 'data_feeds', 'products.xml');
 const DEFAULT_META_PATH = path.resolve(__dirname, 'data_feeds', 'meta_data.xml');
 const DB_PATH = path.resolve(__dirname, '.cache', 'gmc-sync.db');
@@ -795,9 +808,10 @@ async function deleteStaleProducts(
   db: SqliteDatabase,
   dryRun: boolean,
   batchSize: number,
-): Promise<void> {
+): Promise<DeleteReport> {
+  const report: DeleteReport = { planned: offerIds.length, deleted: 0, alreadyGone: 0, failed: 0 };
   if (!offerIds.length) {
-    return;
+    return report;
   }
 
   const total = offerIds.length;
@@ -842,24 +856,29 @@ async function deleteStaleProducts(
       const position = start + i + 1;
       const entry = resultById.get(i);
       if (!entry) {
+        report.failed += 1;
         logApiError(`Failed to delete product ${restId}`, new Error('Missing batch response entry'));
       } else if (!entry.errors) {
+        report.deleted += 1;
         purgeable.push(offerId);
         console.log(`Deleted product ${restId} (${position}/${total})`);
       } else if (isNotFoundError(entry.errors)) {
         // Already absent from Merchant Center (e.g. the offerId generation
         // changed, or GMC expired it). The desired end state is reached; purge
         // the local record so it stops being flagged stale on every run.
+        report.alreadyGone += 1;
         purgeable.push(offerId);
         console.log(
           `Product ${restId} already absent from Merchant Center; removed stale local record (${position}/${total})`,
         );
       } else {
+        report.failed += 1;
         logApiError(`Failed to delete product ${restId}`, entry.errors);
       }
     }
     deleteVariantRecords(db, purgeable);
   }
+  return report;
 }
 
 async function loadInlineCredentialsFromEnv(): Promise<JWTInput | undefined> {
@@ -1607,17 +1626,14 @@ async function uploadProducts(
   db: SqliteDatabase,
   dryRun: boolean,
   batchSize: number,
-) {
+): Promise<UploadReport> {
+  const report: UploadReport = { planned: items.length, success: 0, failed: 0 };
   if (!items.length) {
     console.log('No product updates detected.');
-    return;
+    return report;
   }
 
   const total = items.length;
-  const report = {
-    success: 0,
-    failed: 0,
-  };
 
   for (let start = 0; start < total; start += batchSize) {
     if (isStopRequested()) {
@@ -1696,6 +1712,43 @@ async function uploadProducts(
   console.log(
     `Upload finished. Success: ${report.success}, Failed: ${report.failed}`,
   );
+  return report;
+}
+
+// Prints a compact, always-last summary so the planned/actual counts survive
+// the flood of per-product log lines.
+function printRunSummary(
+  upload: UploadReport | undefined,
+  del: DeleteReport | undefined,
+  deletesSkipped: boolean,
+  dryRun: boolean,
+): void {
+  const rule = '='.repeat(52);
+  const lines: string[] = [];
+  lines.push(rule);
+  lines.push(dryRun ? 'RUN SUMMARY (dry-run - no changes were made)' : 'RUN SUMMARY');
+  lines.push(rule);
+
+  if (!upload || upload.planned === 0) {
+    lines.push('Uploads:  none needed (feed already in sync)');
+  } else if (dryRun) {
+    lines.push(`Uploads:  ${upload.planned} would be created/updated`);
+  } else {
+    lines.push(`Uploads:  ${upload.planned} planned  ->  ${upload.success} succeeded, ${upload.failed} failed`);
+  }
+
+  if (deletesSkipped) {
+    lines.push('Deletes:  skipped (partial run via --limit)');
+  } else if (!del || del.planned === 0) {
+    lines.push('Deletes:  none needed');
+  } else if (dryRun) {
+    lines.push(`Deletes:  ${del.planned} would be deleted`);
+  } else {
+    lines.push(`Deletes:  ${del.planned} planned  ->  ${del.deleted} deleted, ${del.alreadyGone} already-gone, ${del.failed} failed`);
+  }
+  lines.push(rule);
+
+  console.log(`\n${lines.join('\n')}`);
 }
 
 async function main() {
@@ -1705,8 +1758,13 @@ async function main() {
   console.log(`[run] Started at ${formatTimestamp(startTime)} (EST)`);
 
   let db: SqliteDatabase | null = null;
+  let uploadReport: UploadReport | undefined;
+  let deleteReport: DeleteReport | undefined;
+  let deletesSkipped = false;
+  let dryRun = false;
   try {
     const cliOptions = parseCliArgs(process.argv.slice(2));
+    dryRun = cliOptions.dryRun;
     const merchantId = getEnvVar('GOOGLE_MERCHANT_ID');
     const storeBaseUrl = getEnvVar('STORE_BASE_URL', 'https://l1print.com/');
 
@@ -1782,6 +1840,7 @@ async function main() {
     // covers the slice, so every product beyond the limit would be wrongly
     // flagged stale and deleted from Merchant Center. Skip deletion in that case.
     const isPartialFeed = selectedProducts.length < feedProducts.length;
+    deletesSkipped = isPartialFeed;
     const staleOfferIds = isPartialFeed
       ? []
       : Array.from(cachedVariants.keys()).filter((offerId) => !seenOfferIds.has(offerId));
@@ -1809,16 +1868,18 @@ async function main() {
     );
 
     if (staleOfferIds.length) {
-      await deleteStaleProducts(staleOfferIds, merchantId, mappingOptions, contentApi, db, cliOptions.dryRun, cliOptions.batchSize);
+      deleteReport = await deleteStaleProducts(staleOfferIds, merchantId, mappingOptions, contentApi, db, cliOptions.dryRun, cliOptions.batchSize);
     }
 
-    await uploadProducts(uploadQueue, merchantId, contentApi, db, cliOptions.dryRun, cliOptions.batchSize);
+    uploadReport = await uploadProducts(uploadQueue, merchantId, contentApi, db, cliOptions.dryRun, cliOptions.batchSize);
   } finally {
     if (db) {
       db.close();
       dbInstance = null;
     }
   }
+
+  printRunSummary(uploadReport, deleteReport, deletesSkipped, dryRun);
 
   const endTime = Date.now();
   const durationSeconds = ((endTime - startTime) / 1000).toFixed(2);
@@ -1870,6 +1931,7 @@ export {
   getRetryDelayMs,
   withTimeout,
   describeVariant,
+  printRunSummary,
   logApiError,
   logDuplicateOfferId,
   loadFeedProducts,
@@ -1885,6 +1947,8 @@ export type {
   InferenceOptions,
   FeedProduct,
   CliOptions,
+  UploadReport,
+  DeleteReport,
 };
 function logApiError(context: string, error: unknown) {
   if (error && typeof error === 'object' && 'errors' in (error as Record<string, unknown>)) {

@@ -37,6 +37,7 @@ import {
   getRetryDelayMs,
   withTimeout,
   describeVariant,
+  printRunSummary,
   logApiError,
   logDuplicateOfferId,
   loadFeedProducts,
@@ -597,4 +598,78 @@ test('parseCliArgs parses --refresh-days into refreshMaxAgeMs; default 25', () =
   assert.equal(parseCliArgs(['--refresh-days', '10']).refreshMaxAgeMs, 10 * DAY);
   assert.equal(parseCliArgs(['--refresh-days=7']).refreshMaxAgeMs, 7 * DAY);
   assert.equal(parseCliArgs(['--refresh-days', '99']).refreshMaxAgeMs, 25 * DAY); // invalid -> default
+});
+
+// ---------- run summary ----------
+
+function capture(fn: () => void): string {
+  const { log } = console;
+  const out: string[] = [];
+  console.log = (...args: unknown[]) => { out.push(args.map(String).join(' ')); };
+  try { fn(); } finally { console.log = log; }
+  return out.join('\n');
+}
+
+test('printRunSummary shows planned and actual counts', () => {
+  const out = capture(() => printRunSummary(
+    { planned: 12, success: 11, failed: 1 },
+    { planned: 5, deleted: 2, alreadyGone: 3, failed: 0 },
+    false,
+    false,
+  ));
+  assert.ok(out.includes('RUN SUMMARY'));
+  assert.ok(out.includes('12 planned'));
+  assert.ok(out.includes('11 succeeded, 1 failed'));
+  assert.ok(out.includes('5 planned'));
+  assert.ok(out.includes('2 deleted, 3 already-gone, 0 failed'));
+});
+
+test('printRunSummary handles dry-run, skipped deletes, and empty state', () => {
+  const dry = capture(() => printRunSummary(
+    { planned: 3, success: 0, failed: 0 },
+    { planned: 4, deleted: 0, alreadyGone: 0, failed: 0 },
+    false,
+    true,
+  ));
+  assert.ok(dry.includes('dry-run'));
+  assert.ok(dry.includes('3 would be created/updated'));
+  assert.ok(dry.includes('4 would be deleted'));
+
+  const skipped = capture(() => printRunSummary({ planned: 0, success: 0, failed: 0 }, undefined, true, false));
+  assert.ok(skipped.includes('Uploads:  none needed'));
+  assert.ok(skipped.includes('Deletes:  skipped'));
+
+  const none = capture(() => printRunSummary(undefined, undefined, false, false));
+  assert.ok(none.includes('Uploads:  none needed'));
+  assert.ok(none.includes('Deletes:  none needed'));
+});
+
+test('uploadProducts returns a report with planned/success/failed', async () => {
+  const db = makeDb();
+  const { api } = makeApi((entries) =>
+    entries.map((e) => (e.product?.offerId === 'B' ? errorEntry(e.batchId as number) : { batchId: e.batchId as number })),
+  );
+  const items: UploadQueueItem[] = [
+    { product: { offerId: 'A' }, hash: 'h1' },
+    { product: { offerId: 'B' }, hash: 'h2' },
+  ];
+  const report = await quiet(() => uploadProducts(items, 'M', api, db, false, 5));
+  assert.deepEqual(report, { planned: 2, success: 1, failed: 1 });
+  db.close();
+});
+
+test('deleteStaleProducts returns a report with deleted/alreadyGone/failed', async () => {
+  const db = makeDb();
+  upsertVariantRecords(db, [record('A'), record('B'), record('C')]);
+  const { api } = makeApi((entries) =>
+    entries.map((e) => {
+      const id = String(e.productId);
+      if (id.endsWith(':A')) return { batchId: e.batchId as number };
+      if (id.endsWith(':B')) return notFoundEntry(e.batchId as number);
+      return errorEntry(e.batchId as number);
+    }),
+  );
+  const report = await quiet(() => deleteStaleProducts(['A', 'B', 'C'], 'M', MAPPING, api, db, false, 10));
+  assert.deepEqual(report, { planned: 3, deleted: 1, alreadyGone: 1, failed: 1 });
+  db.close();
 });
