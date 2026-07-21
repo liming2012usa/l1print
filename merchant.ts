@@ -32,6 +32,15 @@ export function priceToMicros(value?: string | null): string | undefined {
 // Translates our internal flat product (still produced by the existing mapping
 // pipeline) into a Merchant API ProductInput. Attributes move under
 // productAttributes; targetCountry/channel are dropped in favor of feedLabel.
+// Content API accepted human strings ("in stock", "new", "male", "adult") for
+// several attributes that are strict enums in Merchant API. Convert to the
+// enum form: uppercase with spaces as underscores ("in stock" -> "IN_STOCK").
+export function toEnumValue(value?: string | null): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  return trimmed.toUpperCase().replace(/\s+/g, '_');
+}
+
 export function toProductInput(product: SchemaProduct, feedLabel: string): ProductInput {
   const attributes: ProductAttributes = {
     title: product.title ?? undefined,
@@ -39,8 +48,8 @@ export function toProductInput(product: SchemaProduct, feedLabel: string): Produ
     link: product.link ?? undefined,
     imageLink: product.imageLink ?? undefined,
     additionalImageLinks: product.additionalImageLinks ?? undefined,
-    availability: product.availability ?? undefined,
-    condition: product.condition ?? undefined,
+    availability: toEnumValue(product.availability),
+    condition: toEnumValue(product.condition),
     brand: product.brand ?? undefined,
     mpn: product.mpn ?? undefined,
     googleProductCategory: product.googleProductCategory ?? undefined,
@@ -48,8 +57,8 @@ export function toProductInput(product: SchemaProduct, feedLabel: string): Produ
     color: product.color ?? undefined,
     // Merchant API takes a single `size`; our internal product carries one-element sizes[].
     size: product.sizes?.[0] ?? undefined,
-    gender: product.gender ?? undefined,
-    ageGroup: product.ageGroup ?? undefined,
+    gender: toEnumValue(product.gender),
+    ageGroup: toEnumValue(product.ageGroup),
     itemGroupId: product.itemGroupId ?? undefined,
     customLabel0: product.customLabel0 ?? undefined,
     price: product.price

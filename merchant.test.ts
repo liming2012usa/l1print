@@ -6,6 +6,7 @@ import {
   toProductInput,
   encodeProductInputName,
   runPool,
+  toEnumValue,
 } from './merchant.js';
 
 test('priceToMicros converts to micros; handles empty/invalid', () => {
@@ -76,6 +77,18 @@ test('toProductInput moves attributes under productAttributes and converts price
   assert.deepEqual(a.additionalImageLinks, ['https://img/2.jpg']);
   assert.deepEqual(a.price, { amountMicros: '24990000', currencyCode: 'USD' });
   assert.equal(a.googleProductCategory, '212');
+  // enum attributes are normalized to Merchant API form
+  assert.equal(a.availability, 'IN_STOCK');
+  assert.equal(a.condition, 'NEW');
+  assert.equal(a.gender, 'MALE');
+  assert.equal(a.ageGroup, 'ADULT');
+});
+
+test('toEnumValue uppercases and underscores; empty -> undefined', () => {
+  assert.equal(toEnumValue('in stock'), 'IN_STOCK');
+  assert.equal(toEnumValue('New'), 'NEW');
+  assert.equal(toEnumValue('  '), undefined);
+  assert.equal(toEnumValue(undefined), undefined);
 });
 
 test('toProductInput omits price when absent', () => {
