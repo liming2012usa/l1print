@@ -125,6 +125,8 @@ const API_DATA_SOURCE_DISPLAY_NAME = 'L1Print API Feed';
 export async function ensureApiDataSource(
   auth: GoogleAuth,
   account: string,
+  feedLabel: string,
+  contentLanguage: string,
 ): Promise<string> {
   const client = createDataSourcesClient(auth);
 
@@ -144,11 +146,14 @@ export async function ensureApiDataSource(
     parent: account,
     requestBody: {
       displayName: API_DATA_SOURCE_DISPLAY_NAME,
-      // No fileInput => API data source. feedLabel/contentLanguage left unset so
-      // it accepts all of our products regardless of combination. Local listings
-      // are disabled because our products have no physical-store inventory
-      // (otherwise every product is disapproved for FREE_LOCAL_LISTINGS).
+      // No fileInput => API data source. feedLabel/contentLanguage/countries are
+      // required for products to have a target country; without countries they
+      // sit forever in "Under review". Local listings are disabled because our
+      // products have no physical-store inventory.
       primaryProductDataSource: {
+        feedLabel,
+        contentLanguage,
+        countries: [feedLabel],
         destinations: [
           { destination: 'FREE_LOCAL_LISTINGS', state: 'DISABLED' },
           { destination: 'FREE_LISTINGS', state: 'ENABLED' },

@@ -1870,7 +1870,8 @@ async function main() {
 
     const auth = await createGoogleAuth();
     const account = `accounts/${merchantId}`;
-    const dataSource = cliOptions.dataSource ?? await ensureApiDataSource(auth, account);
+    const dataSource = cliOptions.dataSource
+      ?? await ensureApiDataSource(auth, account, cliOptions.feedLabel, mappingOptions.contentLanguage);
     const ctx: MerchantContext = {
       products: createMerchantClient(auth),
       account,
