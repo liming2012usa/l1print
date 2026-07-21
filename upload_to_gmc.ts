@@ -1592,53 +1592,69 @@ async function createGoogleAuth() {
   });
 }
 
-// Inserts one product, retrying only on transient network errors (matching the
-// old per-item policy). Returns true on success.
-async function uploadOne(ctx: MerchantContext, product: SchemaProduct, label: string): Promise<boolean> {
-  let attempt = 0;
+// Runs a single API action with retries. Rate-limit (429) errors are retried
+// with backoff (respecting Retry-After) up to a bounded number of times, since
+// fanning out individual requests can trip QPS limits. Transient network errors
+// retry unbounded (matching the old per-item policy). notFound is surfaced so
+// deletes can treat "already gone" as success.
+async function callWithRetries(
+  action: () => Promise<unknown>,
+  label: string,
+): Promise<'ok' | 'notfound' | 'failed'> {
+  let networkAttempt = 0;
+  let rateLimitAttempt = 0;
   while (true) {
-    if (isStopRequested()) return false;
+    if (isStopRequested()) return 'failed';
     try {
-      await withTimeout(insertProductInput(ctx, product), API_REQUEST_TIMEOUT_MS, `upload ${product.offerId}`);
-      return true;
+      await withTimeout(action(), API_REQUEST_TIMEOUT_MS, label);
+      return 'ok';
     } catch (error) {
-      logApiError(`Failed to upload product ${product.offerId} (${label})`, error);
-      if (!isNetworkError(error)) return false;
-      const delayMs = getRetryDelayMs(attempt);
-      attempt += 1;
-      console.error(colorizeRed(`Network issue detected. Retrying upload in ${Math.round(delayMs / 1000)}s...`));
+      if (isNotFoundError(error)) return 'notfound';
+      if (isRateLimitError(error)) {
+        if (rateLimitAttempt >= MAX_RATE_LIMIT_RETRIES) {
+          logApiError(`${label} - giving up after ${MAX_RATE_LIMIT_RETRIES} rate-limit retries`, error);
+          return 'failed';
+        }
+        // Prefer server's Retry-After; else exponential backoff. Add jitter so
+        // the many concurrent workers don't all retry in lockstep.
+        const base = getRetryAfterMs(error) ?? getRetryDelayMs(rateLimitAttempt);
+        const delayMs = base + Math.floor(Math.random() * 1000);
+        rateLimitAttempt += 1;
+        console.error(colorizeRed(`Rate limited. Retrying ${label} in ${Math.round(delayMs / 1000)}s...`));
+        await sleep(delayMs);
+        continue;
+      }
+      logApiError(`Failed: ${label}`, error);
+      if (!isNetworkError(error)) return 'failed';
+      const delayMs = getRetryDelayMs(networkAttempt);
+      networkAttempt += 1;
+      console.error(colorizeRed(`Network issue detected. Retrying ${label} in ${Math.round(delayMs / 1000)}s...`));
       await sleep(delayMs);
     }
   }
 }
 
-// Deletes one product. notFound => already gone (purge locally). Retries only
-// on transient network errors.
+async function uploadOne(ctx: MerchantContext, product: SchemaProduct, label: string): Promise<boolean> {
+  const result = await callWithRetries(
+    () => insertProductInput(ctx, product),
+    `upload product ${product.offerId} (${label})`,
+  );
+  return result === 'ok';
+}
+
+// notFound => already gone (purge locally).
 async function deleteOne(
   ctx: MerchantContext,
   contentLanguage: string,
   offerId: string,
 ): Promise<'deleted' | 'gone' | 'failed'> {
-  let attempt = 0;
-  while (true) {
-    if (isStopRequested()) return 'failed';
-    try {
-      await withTimeout(
-        deleteProductInput(ctx, contentLanguage, offerId),
-        API_REQUEST_TIMEOUT_MS,
-        `delete ${offerId}`,
-      );
-      return 'deleted';
-    } catch (error) {
-      if (isNotFoundError(error)) return 'gone';
-      logApiError(`Failed to delete product ${offerId}`, error);
-      if (!isNetworkError(error)) return 'failed';
-      const delayMs = getRetryDelayMs(attempt);
-      attempt += 1;
-      console.error(colorizeRed(`Network issue detected. Retrying delete in ${Math.round(delayMs / 1000)}s...`));
-      await sleep(delayMs);
-    }
-  }
+  const result = await callWithRetries(
+    () => deleteProductInput(ctx, contentLanguage, offerId),
+    `delete product ${offerId}`,
+  );
+  if (result === 'ok') return 'deleted';
+  if (result === 'notfound') return 'gone';
+  return 'failed';
 }
 
 function describeVariant(product: SchemaProduct): { displayTitle: string; variantLabel: string } {
@@ -1924,6 +1940,8 @@ if (isMainModule) {
 export {
   isNotFoundError,
   isNetworkError,
+  isRateLimitError,
+  getRetryAfterMs,
   parseConcurrency,
   parseRefreshDays,
   parseConfirmDelaySeconds,
@@ -2015,6 +2033,30 @@ function isNotFoundError(error: unknown): boolean {
     }
   }
   return false;
+}
+
+const MAX_RATE_LIMIT_RETRIES = 6;
+const RATE_LIMIT_REASONS = new Set(['rateLimitExceeded', 'userRateLimitExceeded', 'quotaExceeded']);
+
+// True for HTTP 429 / quota errors. Fanning out individual Merchant API requests
+// (no more custombatch) makes these more likely, so we back off and retry.
+function isRateLimitError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const e = error as { code?: unknown; status?: unknown; errors?: Array<{ reason?: string }> };
+  if (e.code === 429 || e.code === '429' || e.status === 429) return true;
+  return (e.errors ?? []).some((entry) => entry?.reason != null && RATE_LIMIT_REASONS.has(entry.reason));
+}
+
+// Reads a Retry-After header (seconds or HTTP date) from a Gaxios-style error.
+function getRetryAfterMs(error: unknown): number | undefined {
+  const headers = (error as { response?: { headers?: Record<string, string> } })?.response?.headers;
+  const raw = headers?.['retry-after'];
+  if (!raw) return undefined;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const timestamp = Date.parse(raw);
+  if (!Number.isNaN(timestamp)) return Math.max(0, timestamp - Date.now());
+  return undefined;
 }
 
 const NETWORK_ERROR_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT']);

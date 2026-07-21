@@ -10,6 +10,8 @@ import type { MerchantContext } from './merchant.js';
 import {
   isNotFoundError,
   isNetworkError,
+  isRateLimitError,
+  getRetryAfterMs,
   parseConcurrency,
   parseRefreshDays,
   parseConfirmDelaySeconds,
@@ -199,6 +201,49 @@ test('hashProduct is deterministic and sensitive to content', () => {
   const p = { offerId: 'A', title: 't', color: 'Red' } as content_v2_1.Schema$Product;
   assert.equal(hashProduct(p), hashProduct({ ...p }));
   assert.notEqual(hashProduct(p), hashProduct({ ...p, title: 't2' }));
+});
+
+// ---------- rate limiting ----------
+
+test('isRateLimitError detects 429 and quota reasons', () => {
+  assert.equal(isRateLimitError({ code: 429 }), true);
+  assert.equal(isRateLimitError({ status: 429 }), true);
+  assert.equal(isRateLimitError({ errors: [{ reason: 'rateLimitExceeded' }] }), true);
+  assert.equal(isRateLimitError({ errors: [{ reason: 'userRateLimitExceeded' }] }), true);
+  assert.equal(isRateLimitError({ errors: [{ reason: 'quotaExceeded' }] }), true);
+  assert.equal(isRateLimitError({ code: 500 }), false);
+  assert.equal(isRateLimitError({ errors: [{ reason: 'notFound' }] }), false);
+  assert.equal(isRateLimitError(null), false);
+});
+
+test('getRetryAfterMs parses seconds and HTTP date; missing -> undefined', () => {
+  assert.equal(getRetryAfterMs({ response: { headers: { 'retry-after': '2' } } }), 2000);
+  assert.equal(getRetryAfterMs({ response: { headers: {} } }), undefined);
+  assert.equal(getRetryAfterMs({}), undefined);
+  const future = new Date(Date.now() + 3000).toUTCString();
+  const ms = getRetryAfterMs({ response: { headers: { 'retry-after': future } } });
+  assert.ok(ms !== undefined && ms > 500 && ms <= 3000);
+});
+
+test('uploadProducts retries a rate-limited item, then succeeds', async () => {
+  const db = makeDb();
+  let calls = 0;
+  const { ctx } = makeCtx({
+    onInsert: (offerId) => {
+      if (offerId === 'A') {
+        calls += 1;
+        if (calls === 1) throw { code: 429, response: { headers: { 'retry-after': '0' } } };
+      }
+    },
+  });
+  const items: UploadQueueItem[] = [{ product: { offerId: 'A' }, hash: 'h1' }];
+
+  const report = await quiet(() => uploadProducts(items, ctx, db, false, 1));
+
+  assert.deepEqual(report, { planned: 1, success: 1, failed: 0 });
+  assert.equal(calls, 2); // retried once after the 429
+  assert.equal(loadCachedVariants(db).has('A'), true);
+  db.close();
 });
 
 // ---------- uploadProducts (Merchant API + pool) ----------
