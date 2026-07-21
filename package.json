@@ -12,13 +12,13 @@
     "delete:gmc": "npx tsx delete_products.ts --file data_feeds/products-delete.xml",
     "typecheck": "tsc --noEmit",
     "pretest": "npm run typecheck",
-    "test": "node --import tsx --test upload_to_gmc.test.ts"
+    "test": "node --import tsx --test upload_to_gmc.test.ts merchant.test.ts"
   },
   "dependencies": {
     "adm-zip": "^0.5.10",
     "better-sqlite3": "^9.4.3",
     "dotenv": "^17.2.3",
-    "googleapis": "^132.0.0",
+    "googleapis": "^173.0.0",
     "he": "^1.2.0",
     "xml2js": "^0.6.2"
   },
