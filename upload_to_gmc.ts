@@ -169,8 +169,6 @@ const PREFERRED_IMAGE_SIZE_ID = '13';
 const API_REQUEST_TIMEOUT_MS = 60_000;
 const RETRY_BASE_DELAY_MS = 10_000;
 const RETRY_MAX_DELAY_MS = 120_000;
-// products.custombatch packs many operations into a single API round-trip.
-// Google accepts large batches; we keep a conservative default and a hard cap.
 // Merchant API has no custombatch; we fan out individual requests with this
 // many in flight at once.
 const DEFAULT_CONCURRENCY = 20;
@@ -817,9 +815,6 @@ function hashProduct(product: SchemaProduct): string {
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
-function createRestProductId(offerId: string, mapping: MappingOptions): string {
-  return `${mapping.channel}:${mapping.contentLanguage}:${mapping.targetCountry}:${offerId}`;
-}
 
 async function deleteStaleProducts(
   offerIds: string[],
@@ -1948,7 +1943,6 @@ export {
   parseConfirmDelaySeconds,
   shouldReuploadVariant,
   parseLimit,
-  createRestProductId,
   buildVariantOfferId,
   hashProduct,
   upsertVariantRecord,

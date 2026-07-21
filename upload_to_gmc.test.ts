@@ -17,7 +17,6 @@ import {
   parseConfirmDelaySeconds,
   shouldReuploadVariant,
   parseLimit,
-  createRestProductId,
   buildVariantOfferId,
   hashProduct,
   loadCachedVariants,
@@ -183,10 +182,6 @@ test('parseLimit accepts positive numbers only', () => {
   assert.equal(parseLimit('5'), 5);
   assert.equal(parseLimit('0'), undefined);
   assert.equal(parseLimit('x'), undefined);
-});
-
-test('createRestProductId builds channel:lang:country:offerId', () => {
-  assert.equal(createRestProductId('ABC-one size', MAPPING), 'online:en:US:ABC-one size');
 });
 
 test('buildVariantOfferId normalizes color but keeps raw lowercased size', () => {
