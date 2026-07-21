@@ -145,8 +145,16 @@ export async function ensureApiDataSource(
     requestBody: {
       displayName: API_DATA_SOURCE_DISPLAY_NAME,
       // No fileInput => API data source. feedLabel/contentLanguage left unset so
-      // it accepts all of our products regardless of combination.
-      primaryProductDataSource: {},
+      // it accepts all of our products regardless of combination. Local listings
+      // are disabled because our products have no physical-store inventory
+      // (otherwise every product is disapproved for FREE_LOCAL_LISTINGS).
+      primaryProductDataSource: {
+        destinations: [
+          { destination: 'FREE_LOCAL_LISTINGS', state: 'DISABLED' },
+          { destination: 'FREE_LISTINGS', state: 'ENABLED' },
+          { destination: 'SHOPPING_ADS', state: 'ENABLED' },
+        ],
+      },
     },
   });
   const name = created.data.name;
