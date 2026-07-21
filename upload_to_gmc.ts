@@ -8,6 +8,14 @@ import type { JWTInput } from 'google-auth-library';
 import { parseStringPromise } from 'xml2js';
 import he from 'he';
 import dotenv from 'dotenv';
+import {
+  createMerchantClient,
+  ensureApiDataSource,
+  insertProductInput,
+  deleteProductInput,
+  runPool,
+  type MerchantContext,
+} from './merchant.js';
 
 type SchemaProduct = content_v2_1.Schema$Product;
 
@@ -21,7 +29,9 @@ interface CliOptions {
   metaPath: string;
   dryRun: boolean;
   limit?: number;
-  batchSize: number;
+  concurrency: number;
+  dataSource?: string;
+  feedLabel: string;
   refreshMaxAgeMs: number;
   confirmDelayMs: number;
   includeDescriptionInInference: boolean;
@@ -161,8 +171,11 @@ const RETRY_BASE_DELAY_MS = 10_000;
 const RETRY_MAX_DELAY_MS = 120_000;
 // products.custombatch packs many operations into a single API round-trip.
 // Google accepts large batches; we keep a conservative default and a hard cap.
-const DEFAULT_BATCH_SIZE = 500;
-const MAX_BATCH_SIZE = 1000;
+// Merchant API has no custombatch; we fan out individual requests with this
+// many in flight at once.
+const DEFAULT_CONCURRENCY = 20;
+const MAX_CONCURRENCY = 50;
+const DEFAULT_FEED_LABEL = 'US';
 // GMC products expire ~30 days after their last insert/update. Re-upload
 // unchanged products once they are older than this so they never lapse. Kept
 // safely under 30 days; requires the sync to run at least every few days.
@@ -273,7 +286,9 @@ function parseCliArgs(args: string[]): CliOptions {
   let metaPath = DEFAULT_META_PATH;
   let dryRun = false;
   let limit: number | undefined;
-  let batchSize = parseBatchSize(process.env.GMC_BATCH_SIZE) ?? DEFAULT_BATCH_SIZE;
+  let concurrency = parseConcurrency(process.env.GMC_CONCURRENCY) ?? DEFAULT_CONCURRENCY;
+  let dataSource = process.env.GMC_DATA_SOURCE?.trim() || undefined;
+  let feedLabel = process.env.GMC_FEED_LABEL?.trim() || DEFAULT_FEED_LABEL;
   let refreshDays = parseRefreshDays(process.env.GMC_REFRESH_DAYS) ?? DEFAULT_REFRESH_DAYS;
   let confirmDelaySeconds = parseConfirmDelaySeconds(process.env.GMC_CONFIRM_DELAY) ?? DEFAULT_CONFIRM_DELAY_SECONDS;
   let includeDescriptionInInference = false;
@@ -305,12 +320,24 @@ function parseCliArgs(args: string[]): CliOptions {
     } else if (arg.startsWith('--limit=')) {
       const [, value] = arg.split('=');
       limit = parseLimit(value);
-    } else if (arg === '--batch-size' && args[i + 1]) {
-      batchSize = parseBatchSize(args[i + 1]) ?? batchSize;
+    } else if (arg === '--concurrency' && args[i + 1]) {
+      concurrency = parseConcurrency(args[i + 1]) ?? concurrency;
       i += 1;
-    } else if (arg.startsWith('--batch-size=')) {
+    } else if (arg.startsWith('--concurrency=')) {
       const [, value] = arg.split('=');
-      batchSize = parseBatchSize(value) ?? batchSize;
+      concurrency = parseConcurrency(value) ?? concurrency;
+    } else if (arg === '--data-source' && args[i + 1]) {
+      dataSource = args[i + 1];
+      i += 1;
+    } else if (arg.startsWith('--data-source=')) {
+      const [, value] = arg.split('=');
+      dataSource = value;
+    } else if (arg === '--feed-label' && args[i + 1]) {
+      feedLabel = args[i + 1];
+      i += 1;
+    } else if (arg.startsWith('--feed-label=')) {
+      const [, value] = arg.split('=');
+      feedLabel = value;
     } else if (arg === '--refresh-days' && args[i + 1]) {
       refreshDays = parseRefreshDays(args[i + 1]) ?? refreshDays;
       i += 1;
@@ -333,7 +360,9 @@ function parseCliArgs(args: string[]): CliOptions {
     metaPath,
     dryRun,
     limit,
-    batchSize,
+    concurrency,
+    dataSource,
+    feedLabel,
     refreshMaxAgeMs: refreshDays * MS_PER_DAY,
     confirmDelayMs: confirmDelaySeconds * 1000,
     includeDescriptionInInference,
@@ -358,11 +387,11 @@ function parseLimit(value?: string): number | undefined {
   return undefined;
 }
 
-function parseBatchSize(value?: string): number | undefined {
+function parseConcurrency(value?: string): number | undefined {
   if (!value) return undefined;
   const parsed = Number(value);
   if (Number.isFinite(parsed) && parsed >= 1) {
-    return Math.min(Math.floor(parsed), MAX_BATCH_SIZE);
+    return Math.min(Math.floor(parsed), MAX_CONCURRENCY);
   }
   return undefined;
 }
@@ -792,132 +821,46 @@ function createRestProductId(offerId: string, mapping: MappingOptions): string {
   return `${mapping.channel}:${mapping.contentLanguage}:${mapping.targetCountry}:${offerId}`;
 }
 
-// Sends a single products.custombatch request, retrying the whole batch on
-// transient network failures (the same policy the per-item loops used). Returns
-// the per-entry results, or null when the request failed for a non-retryable
-// reason (or a stop was requested) so the caller can leave local state untouched.
-async function runProductsCustomBatch(
-  contentApi: content_v2_1.Content,
-  entries: content_v2_1.Schema$ProductsCustomBatchRequestEntry[],
-  label: string,
-): Promise<content_v2_1.Schema$ProductsCustomBatchResponseEntry[] | null> {
-  let attempt = 0;
-  while (true) {
-    if (isStopRequested()) {
-      return null;
-    }
-    try {
-      const response = await withTimeout(
-        contentApi.products.custombatch({ requestBody: { entries } }),
-        API_REQUEST_TIMEOUT_MS,
-        label,
-      );
-      return response.data.entries ?? [];
-    } catch (error) {
-      logApiError(`${label} request failed`, error);
-      if (!isNetworkError(error)) {
-        return null;
-      }
-      const delayMs = getRetryDelayMs(attempt);
-      attempt += 1;
-      console.error(
-        colorizeRed(`Network issue detected. Retrying ${label} in ${Math.round(delayMs / 1000)}s...`),
-      );
-      await sleep(delayMs);
-    }
-  }
-}
-
-function indexBatchResults(
-  entries: content_v2_1.Schema$ProductsCustomBatchResponseEntry[],
-): Map<number, content_v2_1.Schema$ProductsCustomBatchResponseEntry> {
-  const byId = new Map<number, content_v2_1.Schema$ProductsCustomBatchResponseEntry>();
-  for (const entry of entries) {
-    if (typeof entry.batchId === 'number') {
-      byId.set(entry.batchId, entry);
-    }
-  }
-  return byId;
-}
-
 async function deleteStaleProducts(
   offerIds: string[],
-  merchantId: string,
-  mappingOptions: MappingOptions,
-  contentApi: content_v2_1.Content,
+  ctx: MerchantContext,
+  contentLanguage: string,
   db: SqliteDatabase,
   dryRun: boolean,
-  batchSize: number,
+  concurrency: number,
 ): Promise<DeleteReport> {
   const report: DeleteReport = { planned: offerIds.length, deleted: 0, alreadyGone: 0, failed: 0 };
   if (!offerIds.length) {
     return report;
   }
 
-  const total = offerIds.length;
-  for (let start = 0; start < total; start += batchSize) {
-    if (isStopRequested()) {
-      console.log('Stop requested. Halting product deletion loop.');
-      break;
-    }
-    const chunk = offerIds.slice(start, start + batchSize);
-
-    if (dryRun) {
-      chunk.forEach((offerId, i) => {
-        const restId = createRestProductId(offerId, mappingOptions);
-        console.log(`[dry-run] (${start + i + 1}/${total}) Would delete product ${restId}`);
-      });
-      continue;
-    }
-
-    const entries: content_v2_1.Schema$ProductsCustomBatchRequestEntry[] = chunk.map((offerId, i) => ({
-      batchId: i,
-      merchantId,
-      method: 'delete',
-      productId: createRestProductId(offerId, mappingOptions),
-    }));
-
-    const results = await runProductsCustomBatch(
-      contentApi,
-      entries,
-      `delete batch ${start + 1}-${start + chunk.length} of ${total}`,
-    );
-    if (results === null) {
-      // Whole request failed (non-retryable) or a stop was requested. Errors are
-      // already logged; leave local records intact so the next run retries them.
-      continue;
-    }
-
-    const resultById = indexBatchResults(results);
-    const purgeable: string[] = [];
-    for (let i = 0; i < chunk.length; i += 1) {
-      const offerId = chunk[i];
-      const restId = entries[i].productId as string;
-      const position = start + i + 1;
-      const entry = resultById.get(i);
-      if (!entry) {
-        report.failed += 1;
-        logApiError(`Failed to delete product ${restId}`, new Error('Missing batch response entry'));
-      } else if (!entry.errors) {
-        report.deleted += 1;
-        purgeable.push(offerId);
-        console.log(`Deleted product ${restId} (${position}/${total})`);
-      } else if (isNotFoundError(entry.errors)) {
-        // Already absent from Merchant Center (e.g. the offerId generation
-        // changed, or GMC expired it). The desired end state is reached; purge
-        // the local record so it stops being flagged stale on every run.
-        report.alreadyGone += 1;
-        purgeable.push(offerId);
-        console.log(
-          `Product ${restId} already absent from Merchant Center; removed stale local record (${position}/${total})`,
-        );
-      } else {
-        report.failed += 1;
-        logApiError(`Failed to delete product ${restId}`, entry.errors);
-      }
-    }
-    deleteVariantRecords(db, purgeable);
+  if (dryRun) {
+    offerIds.forEach((offerId, i) => {
+      console.log(`[dry-run] (${i + 1}/${offerIds.length}) Would delete product ${offerId}`);
+    });
+    return report;
   }
+
+  const purgeable: string[] = [];
+  await runPool(offerIds, concurrency, async (offerId) => {
+    if (isStopRequested()) return;
+    const outcome = await deleteOne(ctx, contentLanguage, offerId);
+    if (outcome === 'deleted') {
+      report.deleted += 1;
+      purgeable.push(offerId);
+      console.log(`Deleted product ${offerId}`);
+    } else if (outcome === 'gone') {
+      // Already absent from Merchant Center; purge the stale local record so it
+      // stops being flagged stale on every run.
+      report.alreadyGone += 1;
+      purgeable.push(offerId);
+      console.log(`Product ${offerId} already absent from Merchant Center; removed stale local record`);
+    } else {
+      report.failed += 1;
+    }
+  });
+
+  deleteVariantRecords(db, purgeable);
   return report;
 }
 
@@ -1638,17 +1581,64 @@ function mapFeedProductToGoogleProduct(
   return variants.length ? variants : [{ ...baseProduct, offerId: baseOfferId }];
 }
 
-async function createContentClient() {
+async function createGoogleAuth() {
   const credentialsPath = process.env.GOOGLE_APPLICATION_CREDENTIALS;
   const inlineCredentials = await loadInlineCredentialsFromEnv();
 
-  const googleAuth = new google.auth.GoogleAuth({
+  return new google.auth.GoogleAuth({
     keyFile: credentialsPath,
     credentials: inlineCredentials,
     scopes: ['https://www.googleapis.com/auth/content'],
   });
+}
 
-  return google.content({ version: 'v2.1', auth: googleAuth });
+// Inserts one product, retrying only on transient network errors (matching the
+// old per-item policy). Returns true on success.
+async function uploadOne(ctx: MerchantContext, product: SchemaProduct, label: string): Promise<boolean> {
+  let attempt = 0;
+  while (true) {
+    if (isStopRequested()) return false;
+    try {
+      await withTimeout(insertProductInput(ctx, product), API_REQUEST_TIMEOUT_MS, `upload ${product.offerId}`);
+      return true;
+    } catch (error) {
+      logApiError(`Failed to upload product ${product.offerId} (${label})`, error);
+      if (!isNetworkError(error)) return false;
+      const delayMs = getRetryDelayMs(attempt);
+      attempt += 1;
+      console.error(colorizeRed(`Network issue detected. Retrying upload in ${Math.round(delayMs / 1000)}s...`));
+      await sleep(delayMs);
+    }
+  }
+}
+
+// Deletes one product. notFound => already gone (purge locally). Retries only
+// on transient network errors.
+async function deleteOne(
+  ctx: MerchantContext,
+  contentLanguage: string,
+  offerId: string,
+): Promise<'deleted' | 'gone' | 'failed'> {
+  let attempt = 0;
+  while (true) {
+    if (isStopRequested()) return 'failed';
+    try {
+      await withTimeout(
+        deleteProductInput(ctx, contentLanguage, offerId),
+        API_REQUEST_TIMEOUT_MS,
+        `delete ${offerId}`,
+      );
+      return 'deleted';
+    } catch (error) {
+      if (isNotFoundError(error)) return 'gone';
+      logApiError(`Failed to delete product ${offerId}`, error);
+      if (!isNetworkError(error)) return 'failed';
+      const delayMs = getRetryDelayMs(attempt);
+      attempt += 1;
+      console.error(colorizeRed(`Network issue detected. Retrying delete in ${Math.round(delayMs / 1000)}s...`));
+      await sleep(delayMs);
+    }
+  }
 }
 
 function describeVariant(product: SchemaProduct): { displayTitle: string; variantLabel: string } {
@@ -1661,11 +1651,10 @@ function describeVariant(product: SchemaProduct): { displayTitle: string; varian
 
 async function uploadProducts(
   items: UploadQueueItem[],
-  merchantId: string,
-  contentApi: content_v2_1.Content,
+  ctx: MerchantContext,
   db: SqliteDatabase,
   dryRun: boolean,
-  batchSize: number,
+  concurrency: number,
 ): Promise<UploadReport> {
   const report: UploadReport = { planned: items.length, success: 0, failed: 0 };
   if (!items.length) {
@@ -1673,85 +1662,46 @@ async function uploadProducts(
     return report;
   }
 
-  const total = items.length;
-
-  for (let start = 0; start < total; start += batchSize) {
-    if (isStopRequested()) {
-      console.log('Stop requested. Halting product upload loop.');
-      break;
-    }
-    const chunk = items.slice(start, start + batchSize);
-
-    // Build the batch, skipping malformed items and short-circuiting dry runs.
-    const entries: content_v2_1.Schema$ProductsCustomBatchRequestEntry[] = [];
-    const entryItems: UploadQueueItem[] = [];
-    for (const item of chunk) {
-      const { product } = item;
+  if (dryRun) {
+    for (const { product } of items) {
       if (!product.offerId) {
         console.warn('Skipping product with missing offerId.');
         report.failed += 1;
         continue;
       }
-      if (dryRun) {
-        const { variantLabel } = describeVariant(product);
-        console.log(`[dry-run] Would upload product ${product.offerId} (${variantLabel})`);
-        report.success += 1;
-        continue;
-      }
-      entries.push({
-        batchId: entryItems.length,
-        merchantId,
-        method: 'insert',
-        product,
-      });
-      entryItems.push(item);
+      console.log(`[dry-run] Would upload product ${product.offerId} (${describeVariant(product).variantLabel})`);
+      report.success += 1;
     }
-
-    if (!entries.length) {
-      continue;
-    }
-
-    const results = await runProductsCustomBatch(
-      contentApi,
-      entries,
-      `upload batch ${start + 1}-${start + chunk.length} of ${total}`,
-    );
-    if (results === null) {
-      // Whole request failed (non-retryable) or a stop was requested. Count the
-      // batch as failed; nothing is recorded locally so the next run retries.
-      report.failed += entryItems.length;
-      continue;
-    }
-
-    const resultById = indexBatchResults(results);
-    const successfulRecords: CachedVariantRecord[] = [];
-    for (let i = 0; i < entryItems.length; i += 1) {
-      const { product, hash } = entryItems[i];
-      const { displayTitle, variantLabel } = describeVariant(product);
-      const entry = resultById.get(i);
-      if (!entry) {
-        logApiError(`Failed to upload product ${product.offerId} (${displayTitle})`, new Error('Missing batch response entry'));
-        report.failed += 1;
-      } else if (entry.errors) {
-        logApiError(`Failed to upload product ${product.offerId} (${displayTitle})`, entry.errors);
-        report.failed += 1;
-      } else {
-        report.success += 1;
-        console.log(`Uploaded product ${product.offerId} (${variantLabel})`);
-        successfulRecords.push({
-          offerId: product.offerId as string,
-          itemGroupId: product.itemGroupId ?? undefined,
-          hash,
-          updatedAt: Date.now(),
-        });
-      }
-    }
-    upsertVariantRecords(db, successfulRecords);
+    console.log(`Upload finished. Success: ${report.success}, Failed: ${report.failed}`);
+    return report;
   }
 
-  console.log(
-    `Upload finished. Success: ${report.success}, Failed: ${report.failed}`,
-  );
+  const successfulRecords: CachedVariantRecord[] = [];
+  await runPool(items, concurrency, async ({ product, hash }) => {
+    if (isStopRequested()) return;
+    if (!product.offerId) {
+      console.warn('Skipping product with missing offerId.');
+      report.failed += 1;
+      return;
+    }
+    const { displayTitle, variantLabel } = describeVariant(product);
+    const ok = await uploadOne(ctx, product, displayTitle);
+    if (ok) {
+      report.success += 1;
+      console.log(`Uploaded product ${product.offerId} (${variantLabel})`);
+      successfulRecords.push({
+        offerId: product.offerId,
+        itemGroupId: product.itemGroupId ?? undefined,
+        hash,
+        updatedAt: Date.now(),
+      });
+    } else {
+      report.failed += 1;
+    }
+  });
+
+  upsertVariantRecords(db, successfulRecords);
+  console.log(`Upload finished. Success: ${report.success}, Failed: ${report.failed}`);
   return report;
 }
 
@@ -1902,10 +1852,19 @@ async function main() {
       console.log(`Detected ${staleOfferIds.length} products that need to be deleted.`);
     }
 
-    const contentApi = await createContentClient();
+    const auth = await createGoogleAuth();
+    const account = `accounts/${merchantId}`;
+    const dataSource = cliOptions.dataSource ?? await ensureApiDataSource(auth, account);
+    const ctx: MerchantContext = {
+      products: createMerchantClient(auth),
+      account,
+      dataSource,
+      feedLabel: cliOptions.feedLabel,
+    };
 
     console.log(
-      `Using custombatch with batch size ${cliOptions.batchSize}; refreshing unchanged products older than ${Math.round(cliOptions.refreshMaxAgeMs / MS_PER_DAY)} days.`,
+      `Using Merchant API data source ${dataSource} (feedLabel=${cliOptions.feedLabel}), concurrency ${cliOptions.concurrency}; ` +
+        `refreshing unchanged products older than ${Math.round(cliOptions.refreshMaxAgeMs / MS_PER_DAY)} days.`,
     );
 
     // Give the operator a window to read the plan and abort before anything is
@@ -1929,10 +1888,10 @@ async function main() {
 
     if (!aborted) {
       if (staleOfferIds.length) {
-        deleteReport = await deleteStaleProducts(staleOfferIds, merchantId, mappingOptions, contentApi, db, cliOptions.dryRun, cliOptions.batchSize);
+        deleteReport = await deleteStaleProducts(staleOfferIds, ctx, mappingOptions.contentLanguage, db, cliOptions.dryRun, cliOptions.concurrency);
       }
 
-      uploadReport = await uploadProducts(uploadQueue, merchantId, contentApi, db, cliOptions.dryRun, cliOptions.batchSize);
+      uploadReport = await uploadProducts(uploadQueue, ctx, db, cliOptions.dryRun, cliOptions.concurrency);
     }
   } finally {
     if (db) {
@@ -1965,20 +1924,18 @@ if (isMainModule) {
 export {
   isNotFoundError,
   isNetworkError,
-  parseBatchSize,
+  parseConcurrency,
   parseRefreshDays,
   parseConfirmDelaySeconds,
   shouldReuploadVariant,
   parseLimit,
   createRestProductId,
-  indexBatchResults,
   buildVariantOfferId,
   hashProduct,
   upsertVariantRecord,
   upsertVariantRecords,
   deleteVariantRecords,
   loadCachedVariants,
-  runProductsCustomBatch,
   uploadProducts,
   deleteStaleProducts,
   // pure helpers / pipeline
