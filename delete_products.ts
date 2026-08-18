@@ -5,22 +5,25 @@ import { google } from 'googleapis';
 import { parseStringPromise } from 'xml2js';
 import dotenv from 'dotenv';
 import type { JWTInput } from 'google-auth-library';
+import {
+  createMerchantClient,
+  deleteProductInput,
+  isNotFoundError,
+  isForeignDataSourceError,
+  type MerchantContext,
+} from './merchant.js';
 
 interface DeleteCliOptions {
   xmlPath: string;
   dryRun: boolean;
 }
 
-interface MappingOptions {
-  channel: 'online' | 'local';
-  contentLanguage: string;
-  targetCountry: string;
-}
-
 interface FeedProduct {
   id?: string;
   code?: string;
 }
+
+const DEFAULT_FEED_LABEL = 'US';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -131,69 +134,80 @@ async function loadDeleteList(xmlPath: string): Promise<string[]> {
   return Array.from(new Set(offerIds));
 }
 
-async function createContentClient() {
-  const credentialsPath = process.env.GOOGLE_APPLICATION_CREDENTIALS;
-  const inlineCredentials = await loadInlineCredentialsFromEnv();
-
-  const googleAuth = new google.auth.GoogleAuth({
-    keyFile: credentialsPath,
-    credentials: inlineCredentials,
+async function createMerchantContext(merchantId: string, feedLabel: string): Promise<MerchantContext> {
+  const auth = new google.auth.GoogleAuth({
+    keyFile: process.env.GOOGLE_APPLICATION_CREDENTIALS,
+    credentials: await loadInlineCredentialsFromEnv(),
     scopes: ['https://www.googleapis.com/auth/content'],
   });
-
-  return google.content({ version: 'v2.1', auth: googleAuth });
-}
-
-function createRestProductId(offerId: string, mapping: MappingOptions): string {
-  return `${mapping.channel}:${mapping.contentLanguage}:${mapping.targetCountry}:${offerId}`;
+  return {
+    products: createMerchantClient(auth),
+    account: `accounts/${merchantId}`,
+    // Manual tool: delete from an explicit data source. Unlike the sync we do
+    // NOT auto-create one -- deleting from a source we just made is pointless.
+    dataSource: getEnvVar('GMC_DATA_SOURCE'),
+    feedLabel,
+  };
 }
 
 async function deleteProducts(
   offerIds: string[],
-  merchantId: string,
-  mapping: MappingOptions,
-  dryRun: boolean,
+  ctx: MerchantContext | undefined,
+  contentLanguage: string,
 ) {
   if (!offerIds.length) {
     console.log('No offer IDs found in the delete file.');
     return;
   }
 
-  const contentApi = await createContentClient();
-
+  const tally = { deleted: 0, alreadyGone: 0, foreignSource: 0, failed: 0 };
   for (let index = 0; index < offerIds.length; index += 1) {
     const offerId = offerIds[index];
-    const restId = createRestProductId(offerId, mapping);
-    if (dryRun) {
-      console.log(`[dry-run] (${index + 1}/${offerIds.length}) Would delete product ${restId}`);
+    const position = `(${index + 1}/${offerIds.length})`;
+    if (!ctx) {
+      console.log(`[dry-run] ${position} Would delete product ${offerId}`);
       continue;
     }
     try {
-      await contentApi.products.delete({
-        merchantId,
-        productId: restId,
-      });
-      console.log(`Deleted product ${restId} (${index + 1}/${offerIds.length})`);
+      await deleteProductInput(ctx, contentLanguage, offerId);
+      tally.deleted += 1;
+      console.log(`Deleted product ${offerId} ${position}`);
     } catch (error) {
-      console.error(`Failed to delete product ${restId}:`, error);
+      if (isNotFoundError(error)) {
+        tally.alreadyGone += 1;
+        console.log(`Product ${offerId} already absent from Merchant Center ${position}`);
+      } else if (isForeignDataSourceError(error)) {
+        tally.foreignSource += 1;
+        console.log(`Product ${offerId} belongs to another data source; cannot delete from ${ctx.dataSource} ${position}`);
+      } else {
+        tally.failed += 1;
+        console.error(`Failed to delete product ${offerId} ${position}:`, error);
+      }
     }
+  }
+
+  if (ctx) {
+    console.log(
+      `Delete finished: ${tally.deleted} deleted, ${tally.alreadyGone} already-gone, ` +
+        `${tally.foreignSource} in other source, ${tally.failed} failed.`,
+    );
   }
 }
 
 async function main() {
   const cliOptions = parseCliArgs(process.argv.slice(2));
   const merchantId = getEnvVar('GOOGLE_MERCHANT_ID');
-  const mapping: MappingOptions = {
-    channel: (process.env.GOOGLE_CHANNEL ?? 'online') as 'online' | 'local',
-    contentLanguage: process.env.GOOGLE_CONTENT_LANGUAGE ?? 'en',
-    targetCountry: process.env.GOOGLE_TARGET_COUNTRY ?? 'US',
-  };
+  const feedLabel = getEnvVar('GMC_FEED_LABEL', DEFAULT_FEED_LABEL);
+  const contentLanguage = process.env.GOOGLE_CONTENT_LANGUAGE ?? 'en';
 
   console.log(`Loading delete list from ${cliOptions.xmlPath}`);
   const offerIds = await loadDeleteList(cliOptions.xmlPath);
   console.log(`Found ${offerIds.length} offer IDs slated for deletion.`);
 
-  await deleteProducts(offerIds, merchantId, mapping, cliOptions.dryRun);
+  const ctx = cliOptions.dryRun
+    ? undefined
+    : await createMerchantContext(merchantId, feedLabel);
+  await deleteProducts(offerIds, ctx, contentLanguage);
 }
 
 main().catch((error) => {

@@ -13,6 +13,8 @@ import {
   ensureApiDataSource,
   insertProductInput,
   deleteProductInput,
+  isNotFoundError,
+  isForeignDataSourceError,
   runPool,
   type MerchantContext,
 } from './merchant.js';
@@ -2028,45 +2030,6 @@ function logDuplicateOfferId(product: SchemaProduct) {
       `[dup] offerId=${product.offerId} | itemGroupId=${itemGroupId} | color=${color} | size=${size} | title=${title}`,
     ),
   );
-}
-
-function isNotFoundError(error: unknown): boolean {
-  if (error && typeof error === 'object') {
-    const errObj = error as {
-      errors?: Array<{ reason?: string }>;
-      code?: unknown;
-      status?: unknown;
-    };
-    if (errObj.errors?.some((entry) => entry?.reason === 'notFound')) {
-      return true;
-    }
-    if (errObj.code === 404 || errObj.code === '404' || errObj.status === 404) {
-      return true;
-    }
-  }
-  return false;
-}
-
-// A productInputs.delete against the wrong data source returns 400 with reason
-// "INVALID_DATA_SOURCE_DOES_NOT_MATCH_ITEM": the item exists but is owned by a
-// different source (e.g. the legacy Content API feed mid-migration). Not a
-// retryable failure -- we simply cannot manage it from our data source.
-function isForeignDataSourceError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false;
-  const e = error as {
-    code?: unknown;
-    status?: unknown;
-    response?: { data?: { error?: { details?: Array<{ metadata?: { REASON?: string } }> } } };
-    message?: unknown;
-  };
-  const is400 = e.code === 400 || e.code === '400' || e.status === 400;
-  if (!is400) return false;
-  const details = e.response?.data?.error?.details ?? [];
-  if (details.some((d) => d?.metadata?.REASON === 'INVALID_DATA_SOURCE_DOES_NOT_MATCH_ITEM')) {
-    return true;
-  }
-  const message = typeof e.message === 'string' ? e.message.toLowerCase() : '';
-  return message.includes('does not belong to the given data source');
 }
 
 const MAX_RATE_LIMIT_RETRIES = 6;
