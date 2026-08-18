@@ -9,6 +9,7 @@ import type { content_v2_1 } from 'googleapis';
 import type { MerchantContext } from './merchant.js';
 import {
   isNotFoundError,
+  isForeignDataSourceError,
   isNetworkError,
   isRateLimitError,
   getRetryAfterMs,
@@ -80,6 +81,13 @@ const MAPPING = { channel: 'online', contentLanguage: 'en', targetCountry: 'US' 
 
 const notFound = () => ({ code: 404, errors: [{ reason: 'notFound', message: 'gone' }] });
 const serverError = () => ({ code: 500, errors: [{ reason: 'internalError', message: 'boom' }] });
+// Shape of a productInputs.delete against the wrong data source (item lives in
+// another source, e.g. the legacy Content API feed mid-migration).
+const foreignDataSourceError = () => ({
+  code: 400,
+  message: '[dataSource] The item does not belong to the given data source.',
+  response: { data: { error: { details: [{ metadata: { REASON: 'INVALID_DATA_SOURCE_DOES_NOT_MATCH_ITEM' } }] } } },
+});
 
 // Builds a fake Merchant API context. `onInsert`/`onDelete` receive the offerId
 // and may throw (a GMC-shaped error) to drive failure/notFound paths.
@@ -156,6 +164,18 @@ test('isNotFoundError classifies GMC error shapes', () => {
   assert.equal(isNotFoundError({ code: 500 }), false);
   assert.equal(isNotFoundError(null), false);
   assert.equal(isNotFoundError('notFound'), false);
+});
+
+test('isForeignDataSourceError classifies wrong-data-source deletes', () => {
+  assert.equal(isForeignDataSourceError(foreignDataSourceError()), true);
+  // Message fallback (no structured details).
+  assert.equal(isForeignDataSourceError({ code: 400, message: 'The item does not belong to the given data source.' }), true);
+  assert.equal(isForeignDataSourceError({ status: 400, message: 'does not belong to the given data source' }), true);
+  // A 404 is notFound, not foreign.
+  assert.equal(isForeignDataSourceError(notFound()), false);
+  // A different 400 must not match.
+  assert.equal(isForeignDataSourceError({ code: 400, message: 'invalid price' }), false);
+  assert.equal(isForeignDataSourceError(null), false);
 });
 
 test('isNetworkError matches transient codes and messages only', () => {
@@ -295,23 +315,25 @@ test('uploadProducts dry-run makes no API calls and writes nothing', async () =>
 
 // ---------- deleteStaleProducts (Merchant API + pool) ----------
 
-test('deleteStaleProducts purges success and notFound, keeps real errors', async () => {
+test('deleteStaleProducts purges success, notFound and foreign source, keeps real errors', async () => {
   const db = makeDb();
-  upsertVariantRecords(db, [record('A'), record('B'), record('C')]);
+  upsertVariantRecords(db, [record('A'), record('B'), record('C'), record('D')]);
 
   const { ctx } = makeCtx({
     onDelete: (offerId) => {
       if (offerId === 'B') throw notFound(); // already gone
       if (offerId === 'C') throw serverError(); // real error -> keep
+      if (offerId === 'D') throw foreignDataSourceError(); // lives in another source
     },
   });
 
-  await quiet(() => deleteStaleProducts(['A', 'B', 'C'], ctx, 'en', db, false, 10));
+  await quiet(() => deleteStaleProducts(['A', 'B', 'C', 'D'], ctx, 'en', db, false, 10));
 
   const cached = loadCachedVariants(db);
   assert.equal(cached.has('A'), false); // deleted -> purged
   assert.equal(cached.has('B'), false); // notFound -> purged (stops the loop)
   assert.equal(cached.has('C'), true); // error -> retained for next run
+  assert.equal(cached.has('D'), false); // foreign source -> purged (stops the loop)
   db.close();
 });
 
@@ -637,7 +659,7 @@ function capture(fn: () => void): string {
 test('printRunSummary shows planned and actual counts', () => {
   const out = capture(() => printRunSummary(
     { planned: 12, success: 11, failed: 1 },
-    { planned: 5, deleted: 2, alreadyGone: 3, failed: 0 },
+    { planned: 5, deleted: 2, alreadyGone: 2, foreignSource: 1, failed: 0 },
     false,
     false,
   ));
@@ -645,13 +667,13 @@ test('printRunSummary shows planned and actual counts', () => {
   assert.ok(out.includes('12 planned'));
   assert.ok(out.includes('11 succeeded, 1 failed'));
   assert.ok(out.includes('5 planned'));
-  assert.ok(out.includes('2 deleted, 3 already-gone, 0 failed'));
+  assert.ok(out.includes('2 deleted, 2 already-gone, 1 in other source, 0 failed'));
 });
 
 test('printRunSummary handles dry-run, skipped deletes, and empty state', () => {
   const dry = capture(() => printRunSummary(
     { planned: 3, success: 0, failed: 0 },
-    { planned: 4, deleted: 0, alreadyGone: 0, failed: 0 },
+    { planned: 4, deleted: 0, alreadyGone: 0, foreignSource: 0, failed: 0 },
     false,
     true,
   ));
@@ -684,17 +706,18 @@ test('uploadProducts returns a report with planned/success/failed', async () => 
   db.close();
 });
 
-test('deleteStaleProducts returns a report with deleted/alreadyGone/failed', async () => {
+test('deleteStaleProducts returns a report with deleted/alreadyGone/foreignSource/failed', async () => {
   const db = makeDb();
-  upsertVariantRecords(db, [record('A'), record('B'), record('C')]);
+  upsertVariantRecords(db, [record('A'), record('B'), record('C'), record('D')]);
   const { ctx } = makeCtx({
     onDelete: (offerId) => {
       if (offerId === 'B') throw notFound();
       if (offerId === 'C') throw serverError();
+      if (offerId === 'D') throw foreignDataSourceError();
     },
   });
-  const report = await quiet(() => deleteStaleProducts(['A', 'B', 'C'], ctx, 'en', db, false, 10));
-  assert.deepEqual(report, { planned: 3, deleted: 1, alreadyGone: 1, failed: 1 });
+  const report = await quiet(() => deleteStaleProducts(['A', 'B', 'C', 'D'], ctx, 'en', db, false, 10));
+  assert.deepEqual(report, { planned: 4, deleted: 1, alreadyGone: 1, foreignSource: 1, failed: 1 });
   db.close();
 });
 

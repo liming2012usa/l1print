@@ -157,6 +157,7 @@ interface DeleteReport {
   planned: number;
   deleted: number;
   alreadyGone: number;
+  foreignSource: number;
   failed: number;
 }
 
@@ -824,7 +825,7 @@ async function deleteStaleProducts(
   dryRun: boolean,
   concurrency: number,
 ): Promise<DeleteReport> {
-  const report: DeleteReport = { planned: offerIds.length, deleted: 0, alreadyGone: 0, failed: 0 };
+  const report: DeleteReport = { planned: offerIds.length, deleted: 0, alreadyGone: 0, foreignSource: 0, failed: 0 };
   if (!offerIds.length) {
     return report;
   }
@@ -850,6 +851,14 @@ async function deleteStaleProducts(
       report.alreadyGone += 1;
       purgeable.push(offerId);
       console.log(`Product ${offerId} already absent from Merchant Center; removed stale local record`);
+    } else if (outcome === 'foreign') {
+      // Lives in another data source (the legacy Content API feed during
+      // migration); we cannot delete it from ours. Purge the local record so it
+      // stops being retried every run -- it will lapse from the old source on
+      // GMC's own expiry.
+      report.foreignSource += 1;
+      purgeable.push(offerId);
+      console.log(`Product ${offerId} belongs to another data source; removed stale local record`);
     } else {
       report.failed += 1;
     }
@@ -1595,7 +1604,7 @@ async function createGoogleAuth() {
 async function callWithRetries(
   action: () => Promise<unknown>,
   label: string,
-): Promise<'ok' | 'notfound' | 'failed'> {
+): Promise<'ok' | 'notfound' | 'foreign' | 'failed'> {
   let networkAttempt = 0;
   let rateLimitAttempt = 0;
   while (true) {
@@ -1605,6 +1614,10 @@ async function callWithRetries(
       return 'ok';
     } catch (error) {
       if (isNotFoundError(error)) return 'notfound';
+      // Item exists, but in a different data source (e.g. the legacy Content API
+      // feed during migration). We can only manage our own data source, so this
+      // is not a retryable failure.
+      if (isForeignDataSourceError(error)) return 'foreign';
       if (isRateLimitError(error)) {
         if (rateLimitAttempt >= MAX_RATE_LIMIT_RETRIES) {
           logApiError(`${label} - giving up after ${MAX_RATE_LIMIT_RETRIES} rate-limit retries`, error);
@@ -1637,18 +1650,21 @@ async function uploadOne(ctx: MerchantContext, product: SchemaProduct, label: st
   return result === 'ok';
 }
 
-// notFound => already gone (purge locally).
+// notFound => already gone; foreign => lives in another data source (nothing we
+// can delete from here). Both let us purge the stale local record so the sync
+// stops flagging the item on every run.
 async function deleteOne(
   ctx: MerchantContext,
   contentLanguage: string,
   offerId: string,
-): Promise<'deleted' | 'gone' | 'failed'> {
+): Promise<'deleted' | 'gone' | 'foreign' | 'failed'> {
   const result = await callWithRetries(
     () => deleteProductInput(ctx, contentLanguage, offerId),
     `delete product ${offerId}`,
   );
   if (result === 'ok') return 'deleted';
   if (result === 'notfound') return 'gone';
+  if (result === 'foreign') return 'foreign';
   return 'failed';
 }
 
@@ -1745,7 +1761,7 @@ function printRunSummary(
   } else if (dryRun) {
     lines.push(`Deletes:  ${del.planned} would be deleted`);
   } else {
-    lines.push(`Deletes:  ${del.planned} planned  ->  ${del.deleted} deleted, ${del.alreadyGone} already-gone, ${del.failed} failed`);
+    lines.push(`Deletes:  ${del.planned} planned  ->  ${del.deleted} deleted, ${del.alreadyGone} already-gone, ${del.foreignSource} in other source, ${del.failed} failed`);
   }
   lines.push(rule);
 
@@ -1935,6 +1951,7 @@ if (isMainModule) {
 
 export {
   isNotFoundError,
+  isForeignDataSourceError,
   isNetworkError,
   isRateLimitError,
   getRetryAfterMs,
@@ -2028,6 +2045,28 @@ function isNotFoundError(error: unknown): boolean {
     }
   }
   return false;
+}
+
+// A productInputs.delete against the wrong data source returns 400 with reason
+// "INVALID_DATA_SOURCE_DOES_NOT_MATCH_ITEM": the item exists but is owned by a
+// different source (e.g. the legacy Content API feed mid-migration). Not a
+// retryable failure -- we simply cannot manage it from our data source.
+function isForeignDataSourceError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const e = error as {
+    code?: unknown;
+    status?: unknown;
+    response?: { data?: { error?: { details?: Array<{ metadata?: { REASON?: string } }> } } };
+    message?: unknown;
+  };
+  const is400 = e.code === 400 || e.code === '400' || e.status === 400;
+  if (!is400) return false;
+  const details = e.response?.data?.error?.details ?? [];
+  if (details.some((d) => d?.metadata?.REASON === 'INVALID_DATA_SOURCE_DOES_NOT_MATCH_ITEM')) {
+    return true;
+  }
+  const message = typeof e.message === 'string' ? e.message.toLowerCase() : '';
+  return message.includes('does not belong to the given data source');
 }
 
 const MAX_RATE_LIMIT_RETRIES = 6;
